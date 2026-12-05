@@ -77,7 +77,7 @@ from pydantic import BaseModel, Field, EmailStr, validator, field_validator
 
 # Database & ORM
 from sqlalchemy import (
-    create_engine, Column, Integer, String, Boolean, Float,
+    create_engine, Column, Integer, String, Boolean, Float, Uuid,
     Text, DateTime, ForeignKey, UniqueConstraint, Index,
     event, text, inspect, or_, and_, func, case
 )
@@ -189,6 +189,11 @@ if IS_PRODUCTION and DATABASE_URL.startswith("sqlite"):
         "Production requires a PostgreSQL DATABASE_URL or SUPABASE_DB_URL. "
         "Configure the Supabase PostgreSQL connection string in your hosting environment."
     )
+
+# Supabase stores class IDs as UUIDs; SQLite keeps its existing integer IDs.
+CLASS_ID_IS_UUID = not DATABASE_URL.startswith("sqlite")
+ClassId = uuid.UUID if CLASS_ID_IS_UUID else int
+ClassIdType = Uuid(as_uuid=True) if CLASS_ID_IS_UUID else Integer
 
 # CORS Configuration
 _raw_cors = os.getenv("CORS_ORIGINS", "")
@@ -866,7 +871,7 @@ class TeacherProfile(Base):
 class AcademicClass(Base):
     __tablename__ = "classes"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(ClassIdType, primary_key=True, index=True, default=uuid.uuid4 if CLASS_ID_IS_UUID else None)
     name = Column(String(100), nullable=False)
     code = Column(String(50), unique=True, index=True, nullable=False)
     semester = Column(Integer, nullable=False)
@@ -898,7 +903,7 @@ class StudentClassEnrollment(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    class_id = Column(Integer, ForeignKey("classes.id", ondelete="CASCADE"), nullable=False, index=True)
+    class_id = Column(ClassIdType, ForeignKey("classes.id", ondelete="CASCADE"), nullable=False, index=True)
     status = Column(String(30), default="active", nullable=False)  # active | withdrawn | removed
     joined_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
@@ -917,7 +922,7 @@ class ClassEnrollment(Base):
     )
 
     id = Column(Integer, primary_key=True, index=True)
-    class_id = Column(Integer, ForeignKey("classes.id", ondelete="CASCADE"), nullable=False)
+    class_id = Column(ClassIdType, ForeignKey("classes.id", ondelete="CASCADE"), nullable=False)
     student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     status = Column(String(20), nullable=False, default="pending")  # pending, approved, rejected
     requested_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
@@ -950,7 +955,7 @@ class StudyMaterial(Base):
     quarantine_path = Column(String(500), nullable=True)
     is_ai_ready = Column(Boolean, default=True)
     assignment_id = Column(Integer, ForeignKey("teacher_assignments.id", ondelete="SET NULL"), nullable=True, index=True)
-    class_id = Column(Integer, ForeignKey("classes.id", ondelete="SET NULL"), nullable=True, index=True)
+    class_id = Column(ClassIdType, ForeignKey("classes.id", ondelete="SET NULL"), nullable=True, index=True)
     academic_year = Column(String(50), default="2025-2026", nullable=False)
 
     processing_jobs = relationship("DocumentProcessingJob", back_populates="material", cascade="all, delete-orphan")
@@ -1037,7 +1042,7 @@ class AttendanceRecord(Base):
         Index("ix_attendance_class_date_session", "class_id", "date", "session_id"),
     )
     student_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
-    class_id = Column(Integer, ForeignKey("classes.id"), nullable=True, index=True)
+    class_id = Column(ClassIdType, ForeignKey("classes.id"), nullable=True, index=True)
     marked_by = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     teacher_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     subject_id = Column(Integer, ForeignKey("academic_subjects.id"), nullable=True, index=True)
@@ -1063,7 +1068,7 @@ class AttendanceAuditLog(Base):
     id = Column(Integer, primary_key=True, index=True)
     attendance_id = Column(Integer, nullable=True, index=True)
     student_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
-    class_id = Column(Integer, ForeignKey("classes.id"), nullable=False, index=True)
+    class_id = Column(ClassIdType, ForeignKey("classes.id"), nullable=False, index=True)
     subject_id = Column(Integer, ForeignKey("academic_subjects.id"), nullable=True)
     teacher_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     edited_by = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
@@ -1104,7 +1109,7 @@ class TestAssessment(Base):
     instructions = Column(Text, nullable=True)
     evaluation_type = Column(String(50), nullable=True, default="Assessment")
     created_by = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
-    class_id = Column(Integer, ForeignKey("classes.id"), nullable=True, index=True)
+    class_id = Column(ClassIdType, ForeignKey("classes.id"), nullable=True, index=True)
     target_branch = Column(String(100), nullable=True)
     target_semester = Column(Integer, nullable=True)
     target_student_ids_json = Column(Text, nullable=True)
@@ -1198,7 +1203,7 @@ class AttendanceSession(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     teacher_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
-    class_id = Column(Integer, ForeignKey("classes.id"), nullable=False, index=True)
+    class_id = Column(ClassIdType, ForeignKey("classes.id"), nullable=False, index=True)
     subject_id = Column(Integer, ForeignKey("academic_subjects.id"), nullable=True, index=True)
     session_id = Column(String(50), nullable=False, default="S1")
     date = Column(String(50), nullable=False, index=True)
@@ -1410,7 +1415,7 @@ class TeacherAssignment(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     teacher_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    class_id = Column(Integer, ForeignKey("classes.id", ondelete="CASCADE"), nullable=False, index=True)
+    class_id = Column(ClassIdType, ForeignKey("classes.id", ondelete="CASCADE"), nullable=False, index=True)
     subject_id = Column(Integer, ForeignKey("academic_subjects.id", ondelete="CASCADE"), nullable=False, index=True)
     academic_year = Column(String(50), nullable=False)
     status = Column(String(20), default="active", nullable=False)  # active, inactive, archived
@@ -1549,6 +1554,7 @@ def run_additive_migrations(target_engine=None):
     - Preserves existing rows, passwords, files, and relationships.
     """
     eng = target_engine or engine
+    class_id_sql_type = "UUID" if eng.dialect.name == "postgresql" else "INTEGER"
     Base.metadata.create_all(bind=eng)
 
     additions = {
@@ -1562,7 +1568,7 @@ def run_additive_migrations(target_engine=None):
         },
         "attendance": {
             "student_id": "INTEGER REFERENCES users(id)",
-            "class_id": "INTEGER REFERENCES classes(id)",
+            "class_id": f"{class_id_sql_type} REFERENCES classes(id)",
             "marked_by": "INTEGER REFERENCES users(id)",
             "teacher_id": "INTEGER REFERENCES users(id)",
             "subject_id": "INTEGER REFERENCES academic_subjects(id)",
@@ -1580,7 +1586,7 @@ def run_additive_migrations(target_engine=None):
             "instructions": "TEXT",
             "evaluation_type": "VARCHAR(50) DEFAULT 'Assessment'",
             "created_by": "INTEGER REFERENCES users(id)",
-            "class_id": "INTEGER REFERENCES classes(id)",
+            "class_id": f"{class_id_sql_type} REFERENCES classes(id)",
             "target_branch": "VARCHAR(100)",
             "target_semester": "INTEGER",
             "target_student_ids_json": "TEXT",
@@ -1628,7 +1634,7 @@ def run_additive_migrations(target_engine=None):
             "quarantine_path": "VARCHAR(500)",
             "is_ai_ready": "BOOLEAN DEFAULT 1",
             "assignment_id": "INTEGER REFERENCES teacher_assignments(id)",
-            "class_id": "INTEGER REFERENCES classes(id)",
+            "class_id": f"{class_id_sql_type} REFERENCES classes(id)",
             "academic_year": "VARCHAR(50) DEFAULT '2025-2026'"
         },
         "test_attempts": {
@@ -1686,11 +1692,11 @@ def run_additive_migrations(target_engine=None):
             tbl_sql = (row[0] or "") if row else ""
             if "uq_attendance_student_class_date " in tbl_sql or "UNIQUE (student_id, class_id, date)" in tbl_sql:
                 conn.execute(text("PRAGMA foreign_keys=OFF"))
-                conn.execute(text("""
+                conn.execute(text(f"""
                     CREATE TABLE attendance_v2_mig (
                         id INTEGER NOT NULL PRIMARY KEY,
                         student_id INTEGER REFERENCES users(id),
-                        class_id INTEGER REFERENCES classes(id),
+                        class_id {class_id_sql_type} REFERENCES classes(id),
                         marked_by INTEGER REFERENCES users(id),
                         teacher_id INTEGER REFERENCES users(id),
                         subject_id INTEGER REFERENCES academic_subjects(id),
@@ -1912,7 +1918,7 @@ class AIChatPayload(BaseModel):
 
 
 class AttendanceSessionStartPayload(BaseModel):
-    class_id: int
+    class_id: ClassId
     date: Optional[str] = None
     session_id: Optional[str] = "S1"
     title: Optional[str] = Field(default="", max_length=255)
@@ -1920,7 +1926,7 @@ class AttendanceSessionStartPayload(BaseModel):
 
 class StudentCheckInPayload(BaseModel):
     session_row_id: Optional[int] = None
-    class_id: Optional[int] = None
+    class_id: Optional[ClassId] = None
 
 
 class EvaluationQuestionInput(BaseModel):
@@ -1939,7 +1945,7 @@ class EvaluationCreateUpdatePayload(BaseModel):
     instructions: Optional[str] = Field(default="", max_length=4000)
     subject: str = Field(min_length=1, max_length=100)
     evaluation_type: Optional[str] = Field(default="Assessment", max_length=50)
-    class_id: Optional[int] = None
+    class_id: Optional[ClassId] = None
     target_branch: Optional[str] = Field(default="", max_length=100)
     target_semester: Optional[int] = Field(default=None, ge=1, le=8)
     target_student_ids: Optional[List[int]] = None
@@ -2016,7 +2022,7 @@ class MaterialCreate(BaseModel):
     pages: Optional[int] = Field(default=1, ge=1, le=5000)
     semester: int = Field(ge=1, le=8)
     branch: str = Field(min_length=2, max_length=100)
-    class_id: Optional[int] = None
+    class_id: Optional[ClassId] = None
 
 
 class SmartClassCreatePayload(BaseModel):
@@ -2051,7 +2057,7 @@ class MaterialMove(BaseModel):
 
 class AttendanceItem(BaseModel):
     student_id: int
-    class_id: int
+    class_id: ClassId
     date: str
     status: str
     session_id: Optional[str] = None
@@ -2065,7 +2071,7 @@ class AttendanceBatchPayload(BaseModel):
 class AttendanceCorrectionPayload(BaseModel):
     record_id: Optional[int] = None
     student_id: Optional[int] = None
-    class_id: Optional[int] = None
+    class_id: Optional[ClassId] = None
     date: Optional[str] = None
     session_id: Optional[str] = "S1"
     new_status: str
@@ -4427,7 +4433,7 @@ def update_avatar_api(
 
 class AssignmentCreatePayload(BaseModel):
     teacher_id: int
-    class_id: int
+    class_id: ClassId
     subject_id: int
     academic_year: str = "2025-2026"
     status: str = "active"
@@ -4517,7 +4523,7 @@ def create_academic_class(
 
 @portal_router.post("/academic/classes/{class_id}/join")
 def request_class_enrollment(
-    class_id: int,
+    class_id: ClassId,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -4607,7 +4613,7 @@ def review_enrollment_request(
 
 @portal_router.get("/academic/classes/{class_id}/students")
 def list_class_students(
-    class_id: int,
+    class_id: ClassId,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -4655,7 +4661,7 @@ def get_my_results(user: User = Depends(get_current_user), db: Session = Depends
 
 @portal_router.get("/results/class/{class_id}")
 def get_class_results(
-    class_id: int,
+    class_id: ClassId,
     student_id: Optional[int] = None,
     user: User = Depends(require_approved_teacher),
     db: Session = Depends(get_db)
@@ -5064,7 +5070,7 @@ def _sync_class_student_count(cls: AcademicClass, db: Session) -> int:
 
 
 def _notify_enrolled_class_students(
-    class_id: Optional[int],
+    class_id: Optional[ClassId],
     title: str,
     message: str,
     link_tab: str,
@@ -5446,7 +5452,7 @@ def list_teacher_classes(
 
 @portal_router.get("/classes/teacher/{class_id}")
 def get_teacher_class_detail(
-    class_id: int,
+    class_id: ClassId,
     user: User = Depends(require_approved_teacher),
     db: Session = Depends(get_db)
 ):
@@ -5460,7 +5466,7 @@ def get_teacher_class_detail(
 
 @portal_router.post("/classes/{class_id}/revoke")
 def revoke_class_join_code(
-    class_id: int,
+    class_id: ClassId,
     user: User = Depends(require_approved_teacher),
     db: Session = Depends(get_db)
 ):
@@ -5486,7 +5492,7 @@ def revoke_class_join_code(
 
 @portal_router.post("/classes/{class_id}/regenerate-code")
 def regenerate_class_join_code(
-    class_id: int,
+    class_id: ClassId,
     user: User = Depends(require_approved_teacher),
     db: Session = Depends(get_db)
 ):
@@ -5678,7 +5684,7 @@ def list_student_joined_classes(
 
 @portal_router.get("/classes/student/{class_id}")
 def get_student_joined_class_detail(
-    class_id: int,
+    class_id: ClassId,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -6183,7 +6189,7 @@ async def upload_large_material(
     semester: int = Form(...),
     branch: str = Form(...),
     is_ai_approved: bool = Form(True),
-    class_id: Optional[int] = Form(None),
+    class_id: Optional[ClassId] = Form(None),
     file: UploadFile = File(...),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -9423,7 +9429,7 @@ def _student_eligible_classes(user: User, db: Session) -> List[AcademicClass]:
 
 @portal_router.get("/attendance/sessions")
 def list_teacher_attendance_sessions(
-    class_id: Optional[int] = None,
+    class_id: Optional[ClassId] = None,
     date: Optional[str] = None,
     user: User = Depends(require_approved_teacher),
     db: Session = Depends(get_db)
@@ -18939,7 +18945,7 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
               pages: 1,
               content_text: noteBody.trim(),
               is_ai_approved: true,
-              ...(noteClassId ? { class_id: Number(noteClassId) } : {})
+              ...(noteClassId ? { class_id: noteClassId } : {})
             })
           }, token);
           toast.success(`Quick Note "${noteTitle}" published!`);
@@ -20631,7 +20637,7 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
             instructions: form.instructions,
             subject: form.subject.trim(),
             evaluation_type: form.evaluation_type,
-            class_id: form.class_id ? Number(form.class_id) : null,
+            class_id: form.class_id || null,
             target_branch: form.target_branch,
             target_semester: form.target_semester ? Number(form.target_semester) : null,
             target_student_ids: form.target_student_ids,
@@ -24292,7 +24298,7 @@ function AttendanceView({ token, user, navTarget }) {
 
   useEffect(() => {
     if (!staff || !navTarget || !assignments.length) return;
-    const match = assignments.find(a => Number(a.class_id || a.id) === Number(navTarget.class_id));
+    const match = assignments.find(a => String(a.class_id || a.id) === String(navTarget.class_id));
     if (match) {
       setSubView("register");
       setBranch(match.branch || "");
@@ -24308,7 +24314,7 @@ function AttendanceView({ token, user, navTarget }) {
     setSessionBusy(true);
     try {
       const res = await api.startAttendanceSession(token, {
-        class_id: Number(selectedAssignment.class_id || selectedAssignment.id),
+        class_id: selectedAssignment.class_id || selectedAssignment.id,
         date: targetDate,
         session_id: sessionId,
       });
@@ -24481,7 +24487,7 @@ function AttendanceView({ token, user, navTarget }) {
     try {
       const records = dirtyEntries.map(([sid, status]) => ({
         student_id: Number(sid),
-        class_id: Number(selectedAssignment.class_id || selectedAssignment.id),
+        class_id: selectedAssignment.class_id || selectedAssignment.id,
         date: targetDate,
         session_id: sessionId,
         status,
@@ -24509,7 +24515,7 @@ function AttendanceView({ token, user, navTarget }) {
       await api.correctAttendance(token, {
         record_id: correctModal.recordId || undefined,
         student_id: correctModal.student.id,
-        class_id: Number(selectedAssignment.class_id || selectedAssignment.id),
+        class_id: selectedAssignment.class_id || selectedAssignment.id,
         date: targetDate,
         session_id: sessionId,
         new_status: correctStatus,
