@@ -1,0 +1,268 @@
+--- main.orig.py	2026-12-05 05:04:29.067188755 +0000
++++ main.py	2026-12-05 05:05:25.127554432 +0000
+@@ -606,6 +606,24 @@
+ # PDF MALWARE & STRUCTURAL EXPLOIT SCANNING
+ # ==============================================================================
+ 
++def _strip_pdf_stream_bodies(data: bytes) -> bytes:
++    """Removes the binary body between 'stream' and 'endstream' (linear time, no regex backtracking)."""
++    out: List[bytes] = []
++    pos = 0
++    while True:
++        i = data.find(b"stream", pos)
++        if i == -1:
++            out.append(data[pos:])
++            break
++        j = data.find(b"endstream", i + 6)
++        if j == -1:  # unterminated stream: keep the rest so it is still inspected
++            out.append(data[pos:])
++            break
++        out.append(data[pos:i + 6])
++        pos = j + len(b"endstream")
++    return b"".join(out)
++
++
+ def scan_pdf_malware(source: Union[str, bytes]) -> Tuple[bool, str]:
+     """
+     Scans a PDF document for embedded malware, exploit vectors, and active script payloads.
+@@ -645,19 +663,29 @@
+             logger.warning(f"ClamAV scan connection error: {e}. Falling back to internal structural analyzer.")
+ 
+     # 2. Structural & Script Exploit Heuristic Inspection
+-    suspicious_patterns = [
+-        (b"/JavaScript", "Embedded JavaScript action found"),
+-        (b"/JS", "Embedded JS object found"),
+-        (b"/Launch", "Arbitrary system command Launch action found"),
+-        (b"/EmbeddedFiles", "Embedded binary payload container found"),
++    # Only the PDF *structure* is inspected. Binary stream bodies (compressed text, images,
++    # fonts) are essentially random bytes, so searching them for short tokens such as "/JS"
++    # rejected roughly 1 in 13 harmless PDFs. PDF names are also matched as whole tokens.
++    structure = _strip_pdf_stream_bodies(data)
++
++    token_patterns = [
++        (rb"/JavaScript(?![A-Za-z0-9])", "Embedded JavaScript action found"),
++        (rb"/JS(?![A-Za-z0-9])", "Embedded JS object found"),
++        (rb"/Launch(?![A-Za-z0-9])", "Arbitrary system command Launch action found"),
++        (rb"/EmbeddedFiles(?![A-Za-z0-9])", "Embedded binary payload container found"),
++    ]
++    for pat, desc in token_patterns:
++        if re.search(pat, structure):
++            return False, f"Security Violation: PDF contains prohibited active content ({desc})."
++
++    lowered = structure.lower()
++    for needle, desc in (
+         (b"<script", "Cross-site scripting or HTML tag found"),
+         (b"cmd.exe", "Command prompt invocation reference found"),
+         (b"/bin/sh", "Shell script reference found"),
+-        (b"powershell", "PowerShell invocation reference found")
+-    ]
+-
+-    for pat, desc in suspicious_patterns:
+-        if pat in data:
++        (b"powershell", "PowerShell invocation reference found"),
++    ):
++        if needle in lowered:
+             return False, f"Security Violation: PDF contains prohibited active content ({desc})."
+ 
+     return True, "Clean"
+@@ -1655,7 +1683,21 @@
+         }
+     }
+ 
+-    with eng.begin() as conn:
++    is_sqlite = eng.dialect.name == "sqlite"
++    # SQLite keeps one atomic transaction (needed for the attendance table rebuild).
++    # PostgreSQL runs each statement in AUTOCOMMIT so one failing statement can no
++    # longer abort the transaction and silently roll back every later migration step.
++    _migration_ctx = eng.begin() if is_sqlite else eng.connect().execution_options(isolation_level="AUTOCOMMIT")
++
++    def _portable_col_type(col_type: str) -> str:
++        if is_sqlite:
++            return col_type
++        out = col_type.replace("DATETIME", "TIMESTAMP")
++        if out.upper().startswith("BOOLEAN"):
++            out = out.replace("DEFAULT 0", "DEFAULT FALSE").replace("DEFAULT 1", "DEFAULT TRUE")
++        return out
++
++    with _migration_ctx as conn:
+         inspector = inspect(conn)
+         existing_tables = set(inspector.get_table_names())
+ 
+@@ -1665,24 +1707,24 @@
+                 for col_name, col_type in columns.items():
+                     if col_name not in existing_cols:
+                         try:
+-                            conn.execute(text(f'ALTER TABLE "{table}" ADD COLUMN "{col_name}" {col_type}'))
++                            conn.execute(text(f'ALTER TABLE "{table}" ADD COLUMN "{col_name}" {_portable_col_type(col_type)}'))
+                             logger.info(f"Added column {col_name} to {table}")
+                         except Exception as e:
+                             logger.warning(f"Column migration warning for {table}.{col_name}: {e}")
+ 
+         # Auto-migrate existing student accounts and ensure safe backward-compatible defaults on legacy classes
+         try:
+-            conn.execute(text("UPDATE users SET email_verified = 1 WHERE role = 'student' AND (email_verified = 0 OR email_verified IS NULL)"))
+-            conn.execute(text("UPDATE classes SET is_active = 1 WHERE is_active IS NULL"))
+-            conn.execute(text("UPDATE classes SET requires_enrollment = 0 WHERE requires_enrollment IS NULL"))
+-            conn.execute(text("UPDATE classes SET join_code_active = 0 WHERE join_code_active IS NULL"))
++            conn.execute(text("UPDATE users SET email_verified = TRUE WHERE role = 'student' AND (email_verified = FALSE OR email_verified IS NULL)"))
++            conn.execute(text("UPDATE classes SET is_active = TRUE WHERE is_active IS NULL"))
++            conn.execute(text("UPDATE classes SET requires_enrollment = FALSE WHERE requires_enrollment IS NULL"))
++            conn.execute(text("UPDATE classes SET join_code_active = FALSE WHERE join_code_active IS NULL"))
+             conn.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS "uq_classes_join_code" ON "classes" ("join_code")'))
+         except Exception as e:
+             logger.warning(f"Student email_verified / classes auto-migration note: {e}")
+ 
+         # Upgrade legacy attendance unique constraint (student_id, class_id, date) -> (student_id, class_id, date, session_id)
+         try:
+-            row = conn.execute(text("SELECT sql FROM sqlite_master WHERE type='table' AND name='attendance'")).fetchone()
++            row = conn.execute(text("SELECT sql FROM sqlite_master WHERE type='table' AND name='attendance'")).fetchone() if is_sqlite else None
+             tbl_sql = (row[0] or "") if row else ""
+             if "uq_attendance_student_class_date " in tbl_sql or "UNIQUE (student_id, class_id, date)" in tbl_sql:
+                 conn.execute(text("PRAGMA foreign_keys=OFF"))
+@@ -1780,10 +1822,11 @@
+             logger.debug(f"Index migration note: {ie}")
+ 
+         # FTS5 Virtual Table for Grounded Document Chunks
+-        try:
+-            conn.execute(text("CREATE VIRTUAL TABLE IF NOT EXISTS document_chunks_fts USING fts5(chunk_id UNINDEXED, material_id UNINDEXED, page_number UNINDEXED, extracted_text)"))
+-        except Exception as e:
+-            logger.debug(f"FTS5 initialization note: {e}")
++        if is_sqlite:
++            try:
++                conn.execute(text("CREATE VIRTUAL TABLE IF NOT EXISTS document_chunks_fts USING fts5(chunk_id UNINDEXED, material_id UNINDEXED, page_number UNINDEXED, extracted_text)"))
++            except Exception as e:
++                logger.debug(f"FTS5 initialization note: {e}")
+         for stmt in index_statements:
+             try:
+                 conn.execute(text(stmt))
+@@ -6653,7 +6696,7 @@
+     configured = ai_configured_providers()
+     if not configured:
+         raise AIProviderError(
+-            "No AI API key configured. Set OLLAMA_API_KEY, GROQ_API_KEY, or GEMINI_API_KEY in your .env file."
++            "No AI API key configured. Set GROQ_API_KEY (or GEMINI_API_KEY) in the server environment variables."
+         )
+     now = time.time()
+     with _ai_cooldown_lock:
+@@ -7192,7 +7235,7 @@
+     if not ai_is_configured():
+         raise HTTPException(
+             status_code=503,
+-            detail="AI Tutor is not configured. Add OLLAMA_API_KEY, GROQ_API_KEY, or GEMINI_API_KEY to your .env file and restart."
++            detail="AI Tutor is not configured on the server yet. The administrator must set GROQ_API_KEY (or GEMINI_API_KEY) in the hosting environment variables and redeploy."
+         )
+ 
+     role_label = "student" if user.role == "student" else "faculty member"
+@@ -14327,33 +14370,68 @@
+       markAllRead: (token) => api.request("/api/notifications/read-all", { method: "POST" }, token),
+       getFlashcards: (token, deckId = 1) => api.request(`/api/flashcards/${deckId}`, {}, token),
+       answerFlashcard: (token, card_id, remembered) => api.request("/api/flashcards/answer", { method: "POST", body: JSON.stringify({ card_id, remembered }) }, token),
+-      uploadFlashcardDocument: (token, formData, onProgress) => {
+-        return new Promise((resolve, reject) => {
++      // Shared multipart upload: always uses the freshest token, refreshes silently on 401 and retries once.
++      xhrUpload: (endpoint, token, formData, onProgress, fallbackMessage) => {
++        const sendOnce = (bearer) => new Promise((resolve) => {
+           const xhr = new XMLHttpRequest();
+-          xhr.open("POST", "/api/flashcards/upload-document");
++          xhr.open("POST", endpoint);
+           xhr.withCredentials = true;
+-          if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
++          xhr.timeout = 180000;
++          if (bearer) xhr.setRequestHeader("Authorization", `Bearer ${bearer}`);
+           const match = document.cookie.match(/(?:^|;\s*)edunova_csrf=([^;]*)/);
+           if (match) xhr.setRequestHeader("X-CSRF-Token", decodeURIComponent(match[1]));
+           xhr.upload.onprogress = (event) => {
+             if (event.lengthComputable && onProgress) {
+-              const percent = Math.round((event.loaded / event.total) * 100);
+-              onProgress(percent);
++              onProgress(Math.round((event.loaded / event.total) * 100));
+             }
+           };
+           xhr.onload = () => {
+             let parsed = {};
+             try { parsed = JSON.parse(xhr.responseText); } catch (_) {}
+-            if (xhr.status >= 200 && xhr.status < 300) {
+-              resolve(parsed);
+-            } else {
+-              reject(new Error(parsed.detail || "Document upload failed"));
+-            }
++            resolve({ status: xhr.status, data: parsed });
+           };
+-          xhr.onerror = () => reject(new Error("Network error during document upload"));
++          xhr.onerror = () => resolve({ status: 0, data: {} });
++          xhr.ontimeout = () => resolve({ status: -1, data: {} });
+           xhr.send(formData);
+         });
++        const describeError = (status, data) => {
++          if (status === 0) return "Network error during upload. Check your connection and try again.";
++          if (status === -1) return "The upload timed out. Please try again with a smaller file.";
++          if (status === 401) return "Your session expired. Please log in again.";
++          if (status === 413) return "The file is too large for the server.";
++          if (status === 502 || status === 503 || status === 504) {
++            const d = data && typeof data.detail === "string" ? data.detail : "";
++            return d || "The server is busy or waking up. Please wait a few seconds and try again.";
++          }
++          const detail = data && data.detail;
++          if (typeof detail === "string" && detail) return detail;
++          if (Array.isArray(detail) && detail.length) return detail.map(d => d.msg || String(d)).join("; ");
++          return `${fallbackMessage} (server error ${status}).`;
++        };
++        return (async () => {
++          let result = await sendOnce(localStorage.getItem("edunova_token") || token);
++          if (result.status === 401) {
++            try {
++              const refreshRes = await fetch("/api/auth/refresh", {
++                method: "POST",
++                headers: { "Content-Type": "application/json" },
++                credentials: "include"
++              });
++              if (refreshRes.ok) {
++                const refreshData = await refreshRes.json();
++                if (refreshData.access_token) {
++                  localStorage.setItem("edunova_token", refreshData.access_token);
++                  result = await sendOnce(refreshData.access_token);
++                }
++              }
++            } catch (_) {}
++          }
++          if (result.status >= 200 && result.status < 300) return result.data;
++          throw new Error(describeError(result.status, result.data));
++        })();
+       },
++      uploadFlashcardDocument: (token, formData, onProgress) =>
++        api.xhrUpload("/api/flashcards/upload-document", token, formData, onProgress, "Document upload failed"),
+       getFlashcardDocuments: (token) => api.request("/api/flashcards/documents", {}, token),
+       deleteFlashcardDocument: (token, docId) => api.request(`/api/flashcards/documents/${docId}`, { method: "DELETE" }, token),
+       generateFlashcards: (token, payload) => api.request("/api/flashcards/generate", { method: "POST", body: JSON.stringify(payload) }, token),
+@@ -14376,29 +14454,8 @@
+       getStudentSmartClassDetail: (token, classId) => api.request(`/api/classes/student/${classId}`, {}, token),
+       askGroundedAI: (token, message, extra = {}) => api.request("/api/ai/grounded-chat", { method: "POST", body: JSON.stringify({ message, ...extra }) }, token),
+       getUnreadNotificationCount: (token) => api.request("/api/notifications/unread-count", {}, token),
+-      uploadAiDocument: (token, formData, onProgress) => {
+-        return new Promise((resolve, reject) => {
+-          const xhr = new XMLHttpRequest();
+-          xhr.open("POST", "/api/ai/documents/upload");
+-          xhr.withCredentials = true;
+-          if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+-          const match = document.cookie.match(/(?:^|;\s*)edunova_csrf=([^;]*)/);
+-          if (match) xhr.setRequestHeader("X-CSRF-Token", decodeURIComponent(match[1]));
+-          xhr.upload.onprogress = (event) => {
+-            if (event.lengthComputable && onProgress) {
+-              onProgress(Math.round((event.loaded / event.total) * 100));
+-            }
+-          };
+-          xhr.onload = () => {
+-            let parsed = {};
+-            try { parsed = JSON.parse(xhr.responseText); } catch (_) {}
+-            if (xhr.status >= 200 && xhr.status < 300) resolve(parsed);
+-            else reject(new Error(parsed.detail || "AI document upload failed"));
+-          };
+-          xhr.onerror = () => reject(new Error("Network error during document upload"));
+-          xhr.send(formData);
+-        });
+-      },
++      uploadAiDocument: (token, formData, onProgress) =>
++        api.xhrUpload("/api/ai/documents/upload", token, formData, onProgress, "AI document upload failed"),
+       getAiDocuments: (token) => api.request("/api/ai/documents", {}, token),
+       deleteAiDocument: (token, docId) => api.request(`/api/ai/documents/${docId}`, { method: "DELETE" }, token),
+       getAttendanceSessions: (token, classId = "", date = "") => {
